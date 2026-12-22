@@ -2,9 +2,11 @@ package gateway
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/yetone/magpie/internal/provider"
@@ -224,5 +226,89 @@ func TestMergeUnionKeepsSiblingProperties(t *testing.T) {
 	oprops, _ := inner["properties"].(map[string]any)
 	if oprops["a"] == nil || oprops["b"] == nil {
 		t.Fatalf("nullable opt missing properties: %#v", inner)
+	}
+}
+
+// A nullable array carrying a sibling type (as another Magpie hop or relay
+// may emit) must have its outer type stripped by mergeUnion without an
+// orphaned items: {} injected onto the union node. Bare arrays without a
+// union still receive items: {}.
+func TestCopilotGeminiToolShapesNullableArrayWithType(t *testing.T) {
+	in := `{"model":"gemini-4-neon","tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"text_ranges":{"type":"array","anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},"one":{"type":"array","oneOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]},"bare":{"type":"array"}}}}}]}`
+	shaped := copilotGeminiToolShapes(provider.Provider{Account: &provider.Account{Agent: "copilot"}}, provider.Chat, []byte(in))
+	var got struct {
+		Tools []struct {
+			Function struct {
+				Parameters struct {
+					Properties map[string]map[string]any `json:"properties"`
+				} `json:"parameters"`
+			} `json:"function"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(shaped, &got); err != nil {
+		t.Fatal(err)
+	}
+	props := got.Tools[0].Function.Parameters.Properties
+	tr := props["text_ranges"]
+	if _, has := tr["type"]; has {
+		t.Errorf("text_ranges kept type beside anyOf: %#v", tr)
+	}
+	if _, has := tr["items"]; has {
+		t.Errorf("text_ranges gained orphaned items beside anyOf: %#v", tr)
+	}
+	alts, _ := tr["anyOf"].([]any)
+	if len(alts) != 2 {
+		t.Fatalf("text_ranges anyOf = %#v, want 2 branches", tr["anyOf"])
+	}
+	if one := props["one"]; one["items"] != nil {
+		t.Errorf("oneOf array gained orphaned items beside oneOf: %#v", one)
+	}
+	if bare := props["bare"]; bare["items"] == nil {
+		t.Errorf("bare array lost its synthesized items: %#v", bare)
+	}
+}
+
+// Forwarding a Gemini model to a Remote magpie leaves union typing to the
+// destination Magpie, which knows the actual upstream provider (e.g. Copilot
+// vs Vertex), instead of injecting type beside anyOf on the first hop.
+func TestRemoteMagpieSkipsGeminiTypesOnForward(t *testing.T) {
+	fresh(t)
+	var mu sync.Mutex
+	var sent string
+	remote := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/chat/completions" {
+			http.NotFound(w, r)
+			return
+		}
+		b, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		sent = string(b)
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"c1","object":"chat.completion","model":"copilot/gemini-4-neon","choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]}`))
+	}))
+	t.Cleanup(remote.Close)
+
+	if err := provider.Save(provider.Provider{
+		ID:     "remote-magpie",
+		Name:   "Remote magpie",
+		Preset: provider.RemoteMagpiePreset,
+		Key:    "sk-magpie-test",
+		Chat:   remote.URL,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqBody := `{"model":"remote-magpie/copilot/gemini-4-neon","stream":false,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"t","parameters":{"type":"object","properties":{"text_ranges":{"anyOf":[{"type":"array","items":{"type":"string"}},{"type":"null"}]}}}}}]}`
+	rec := httptest.NewRecorder()
+	New().Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/chat/completions", strings.NewReader(reqBody)))
+	if rec.Code != 200 {
+		t.Fatalf("status %d: %s", rec.Code, rec.Body.String())
+	}
+	mu.Lock()
+	got := sent
+	mu.Unlock()
+	if strings.Contains(got, `"text_ranges":{"type":"array","anyOf"`) {
+		t.Fatalf("first hop injected type beside anyOf before remote magpie: %s", got)
 	}
 }

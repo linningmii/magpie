@@ -126,13 +126,6 @@ func shapeForGemini(s map[string]any, root bool, top map[string]any) bool {
 		changed = true
 	}
 
-	// an array with no items: Vertex behind Copilot turns it away, and the
-	// untyped items are typed after (geminiTypes)
-	if s["type"] == "array" && s["items"] == nil {
-		s["items"] = map[string]any{}
-		changed = true
-	}
-
 	// an enum on an array belongs to its items
 	if _, has := s["enum"]; has && s["type"] == "array" {
 		if es, ok := s["enum"].([]any); ok && allStrings(es) {
@@ -163,6 +156,15 @@ func shapeForGemini(s map[string]any, root bool, top map[string]any) bool {
 		} else {
 			changed = mergeUnion(s, "anyOf", alts, top) || changed
 		}
+	}
+
+	// an array with no items: Vertex behind Copilot turns it away, and the
+	// untyped items are typed after (geminiTypes). Run after union folding so
+	// a nullable array that arrived with a sibling type has that type removed
+	// first instead of gaining an orphaned items: {} beside anyOf / oneOf.
+	if s["type"] == "array" && s["items"] == nil && s["anyOf"] == nil && s["oneOf"] == nil {
+		s["items"] = map[string]any{}
+		changed = true
 	}
 
 	if s["type"] == "object" {
